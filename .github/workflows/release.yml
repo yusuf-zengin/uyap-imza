@@ -1,0 +1,290 @@
+name: Build and Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version number (e.g., 1.0.1)'
+        required: true
+        default: '1.0.0'
+
+env:
+  APP_NAME: AkibetSigner
+  JAVA_VERSION: '17'
+
+jobs:
+  # Fat JAR ve macOS build
+  build-macos:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: ${{ env.JAVA_VERSION }}
+
+      - name: Get version
+        id: version
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "VERSION=${{ github.event.inputs.version }}" >> $GITHUB_OUTPUT
+          else
+            echo "VERSION=${GITHUB_REF#refs/tags/v}" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Update VERSION file
+        run: echo "${{ steps.version.outputs.VERSION }}" > VERSION
+
+      - name: Make scripts executable
+        run: chmod +x *.sh
+
+      - name: Build Fat JAR
+        run: ./build-fat-jar.sh
+
+      - name: Build macOS App
+        run: ./build-macos.sh
+
+      - name: List dist directory
+        run: find dist -type f -name "*.jar" -o -name "*.dmg" -o -name "*.zip" 2>/dev/null || true
+
+      - name: Upload Fat JAR
+        uses: actions/upload-artifact@v4
+        with:
+          name: fat-jar
+          path: dist/pwsigner-server-*-fat.jar
+          retention-days: 1
+
+      - name: Upload macOS DMG
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-dmg
+          path: dist/macos/*.dmg
+          retention-days: 1
+          if-no-files-found: warn
+
+      - name: Create macOS ZIP
+        run: |
+          cd dist/macos
+          if [ -d "${{ env.APP_NAME }}.app" ]; then
+            zip -rq "${{ env.APP_NAME }}-${{ steps.version.outputs.VERSION }}-macos.zip" "${{ env.APP_NAME }}.app" -x "*.DS_Store"
+          fi
+
+      - name: Upload macOS ZIP
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-zip
+          path: dist/macos/*.zip
+          retention-days: 1
+          if-no-files-found: warn
+
+  # Windows build
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: ${{ env.JAVA_VERSION }}
+
+      - name: Get version
+        id: version
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "VERSION=${{ github.event.inputs.version }}" >> $GITHUB_OUTPUT
+          else
+            echo "VERSION=${GITHUB_REF#refs/tags/v}" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Update VERSION file
+        shell: bash
+        run: echo "${{ steps.version.outputs.VERSION }}" > VERSION
+
+      - name: Build Fat JAR (for Windows build)
+        shell: bash
+        run: |
+          chmod +x *.sh
+          ./build-fat-jar.sh
+
+      - name: Build Windows App with jpackage
+        shell: cmd
+        run: |
+          set VERSION=${{ steps.version.outputs.VERSION }}
+          set APP_NAME=${{ env.APP_NAME }}
+          set DIST_DIR=%CD%\dist
+          set WINDOWS_DIR=%DIST_DIR%\windows
+          set JPACKAGE_INPUT=%DIST_DIR%\jpackage-input
+          
+          if not exist "%WINDOWS_DIR%" mkdir "%WINDOWS_DIR%"
+          if not exist "%JPACKAGE_INPUT%" mkdir "%JPACKAGE_INPUT%"
+          
+          copy "%DIST_DIR%\pwsigner-server-%VERSION%-fat.jar" "%JPACKAGE_INPUT%\"
+          
+          jpackage --type app-image ^
+            --input "%JPACKAGE_INPUT%" ^
+            --name "%APP_NAME%" ^
+            --main-jar "pwsigner-server-%VERSION%-fat.jar" ^
+            --main-class "tr.gov.tubitak.uekae.esya.api.pwsigner.PWSignerServer" ^
+            --app-version "%VERSION%" ^
+            --vendor "TUBITAK UEKAE" ^
+            --description "MA3API PWSigner Uyumlu Imza Sunucusu" ^
+            --dest "%WINDOWS_DIR%" ^
+            --java-options "--add-exports=jdk.crypto.cryptoki/sun.security.pkcs11.wrapper=ALL-UNNAMED" ^
+            --java-options "--add-opens=jdk.crypto.cryptoki/sun.security.pkcs11.wrapper=ALL-UNNAMED"
+
+      - name: Copy config files to Windows app
+        shell: cmd
+        run: |
+          set APP_NAME=${{ env.APP_NAME }}
+          set WINDOWS_DIR=%CD%\dist\windows
+          set APP_DIR=%WINDOWS_DIR%\%APP_NAME%\app
+          
+          if exist "lisans" xcopy /s /i /q "lisans" "%APP_DIR%\lisans\"
+          if exist "config" xcopy /s /i /q "config" "%APP_DIR%\config\"
+          if exist "public" xcopy /s /i /q "public" "%APP_DIR%\public\"
+
+      - name: Build Windows EXE Installer
+        shell: cmd
+        continue-on-error: true
+        run: |
+          set VERSION=${{ steps.version.outputs.VERSION }}
+          set APP_NAME=${{ env.APP_NAME }}
+          set DIST_DIR=%CD%\dist
+          set WINDOWS_DIR=%DIST_DIR%\windows
+          set JPACKAGE_INPUT=%DIST_DIR%\jpackage-input
+          
+          jpackage --type exe ^
+            --input "%JPACKAGE_INPUT%" ^
+            --name "%APP_NAME%" ^
+            --main-jar "pwsigner-server-%VERSION%-fat.jar" ^
+            --main-class "tr.gov.tubitak.uekae.esya.api.pwsigner.PWSignerServer" ^
+            --app-version "%VERSION%" ^
+            --vendor "TUBITAK UEKAE" ^
+            --description "MA3API PWSigner Uyumlu Imza Sunucusu" ^
+            --dest "%WINDOWS_DIR%" ^
+            --java-options "--add-exports=jdk.crypto.cryptoki/sun.security.pkcs11.wrapper=ALL-UNNAMED" ^
+            --java-options "--add-opens=jdk.crypto.cryptoki/sun.security.pkcs11.wrapper=ALL-UNNAMED" ^
+            --win-dir-chooser ^
+            --win-menu ^
+            --win-shortcut
+
+      - name: Create Windows Portable ZIP
+        shell: powershell
+        run: |
+          $version = "${{ steps.version.outputs.VERSION }}"
+          $appName = "${{ env.APP_NAME }}"
+          $appDir = "dist\windows\$appName"
+          $zipPath = "dist\windows\$appName-$version-windows-portable.zip"
+          
+          if (Test-Path $appDir) {
+            Compress-Archive -Path $appDir -DestinationPath $zipPath -Force
+          }
+
+      - name: List Windows dist
+        shell: bash
+        run: find dist/windows -type f 2>/dev/null || dir dist\windows
+
+      - name: Upload Windows EXE
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-exe
+          path: dist/windows/*.exe
+          retention-days: 1
+          if-no-files-found: warn
+
+      - name: Upload Windows Portable ZIP
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-portable
+          path: dist/windows/*-portable.zip
+          retention-days: 1
+          if-no-files-found: warn
+
+  # Release oluştur
+  create-release:
+    needs: [build-macos, build-windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Get version
+        id: version
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "VERSION=${{ github.event.inputs.version }}" >> $GITHUB_OUTPUT
+          else
+            echo "VERSION=${GITHUB_REF#refs/tags/v}" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+
+      - name: List downloaded artifacts
+        run: find release-assets -type f
+
+      - name: Prepare release assets
+        run: |
+          mkdir -p final-assets
+          find release-assets -type f \( -name "*.jar" -o -name "*.dmg" -o -name "*.zip" -o -name "*.exe" \) -exec cp {} final-assets/ \;
+          ls -la final-assets/
+
+      - name: Create Release
+        uses: softprops/action-gh-release@v1
+        with:
+          tag_name: v${{ steps.version.outputs.VERSION }}
+          name: ${{ env.APP_NAME }} v${{ steps.version.outputs.VERSION }}
+          draft: false
+          prerelease: false
+          generate_release_notes: true
+          files: |
+            final-assets/*
+          body: |
+            ## ${{ env.APP_NAME }} v${{ steps.version.outputs.VERSION }}
+            
+            ### İndirme
+            
+            | Platform | Dosya | Açıklama |
+            |----------|-------|----------|
+            | 🍎 macOS | `*-macos.dmg` | macOS Installer |
+            | 🍎 macOS | `*-macos.zip` | macOS App (zip) |
+            | 🪟 Windows | `*.exe` | Windows Installer |
+            | 🪟 Windows | `*-portable.zip` | Windows Portable |
+            | ☕ Cross-Platform | `*-fat.jar` | Java JAR |
+            
+            ### Kurulum
+            
+            #### macOS
+            1. DMG dosyasını indirin
+            2. ${{ env.APP_NAME }}.app dosyasını Applications klasörüne sürükleyin
+            3. Uygulamayı çalıştırın
+            
+            #### Windows (Installer)
+            1. EXE dosyasını indirin
+            2. Kurulum sihirbazını takip edin
+            3. Başlat menüsünden çalıştırın
+            
+            #### Windows (Portable)
+            1. ZIP dosyasını indirin
+            2. İstediğiniz klasöre çıkarın
+            3. `${{ env.APP_NAME }}/${{ env.APP_NAME }}.exe` dosyasını çalıştırın
+            
+            #### Cross-Platform (Fat JAR)
+            java --add-exports jdk.crypto.cryptoki/sun.security.pkcs11.wrapper=ALL-UNNAMED \
+                 --add-opens jdk.crypto.cryptoki/sun.security.pkcs11.wrapper=ALL-UNNAMED \
+                 -jar pwsigner-server-${{ steps.version.outputs.VERSION }}-fat.jar
+            
